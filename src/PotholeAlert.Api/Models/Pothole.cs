@@ -1,6 +1,4 @@
 ﻿using NetTopologySuite.Geometries;
-using System;
-using System.Reflection;
 namespace PotholeAlert.Api.Models;
 
 public class Pothole
@@ -19,7 +17,7 @@ public class Pothole
      * Remember: on a point, X is LONGITUDE and Y is LATITUDE. That is the reverse of how
      * we normally think of coordinates, but it is the standard for GIS systems.
      */
-    public Pointer Location { get; set; } = null!;
+    public Point Location { get; set; } = null!;
 
     /*
      * The direction the driver was travelling when they reported the pothole, in degrees:

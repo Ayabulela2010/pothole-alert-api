@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/PotholeAlert.Api/PotholeAlert.Api.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/PotholeAlert.Tests/PotholeAlert.Tests.csproj" />
+  </Folder>
+</Solution>

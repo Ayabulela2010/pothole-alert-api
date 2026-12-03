@@ -1,6 +1,9 @@
 ﻿// ControllerBase, [ApiController], [Route], [HttpPost], and ActionResult come from here.
 using Microsoft.AspNetCore.Mvc;
 
+// provides ToListAsync() and the other async database helpers.
+using Microsoft.EntityFrameworkCore;
+
 // Provides Coordinate, GeometryFactory and PrecisionModel, used to build the map point.
 using NetTopologySuite.Geometries;
 
@@ -8,6 +11,8 @@ using NetTopologySuite.Geometries;
 using PotholeAlert.Api.Data;
 using PotholeAlert.Api.Dtos;
 using PotholeAlert.Api.Models;
+using System.Collections.Generic;
+using System.Threading.Tasks;
 
 namespace PotholeAlert.Api.Controllers;
 
@@ -34,6 +39,12 @@ public class PotholesController : ControllerBase
      * PrecisionModel() = keep full decimal precision.
      */
     private static readonly GeometryFactory GeometryFactory = new GeometryFactory(new PrecisionModel(), 4326);
+
+    /*
+     * The most potholes one "nearby" request may return. "const" = a fixed value that never changes.
+     * It stops a single request from pulling back thousands of rows.
+     */
+    private const int MaxNearbyResults = 50;
 
     /*
      * Our link to the database. "readonly" mean it is set once, in the constructor, and never changed.
@@ -102,5 +113,52 @@ public class PotholesController : ControllerBase
          */
         return Created($"/v1/potholes/{pothole.Id}", response);
     }
+
+    /*
+     * [HttpGet("nearby")] answers GET requests to /v1/potholes/nearby.
+     * [FromQuery] says "fill the query object from the address (?latitude=...&longitude=...)".
+     * It it required here because, with [ApiController], complex objects are read from the  request
+     * body by default, and a GET request has no body.
+     * The return type is a list of potholeResponse (possibly an empty list).
+     */
+    [HttpGet("nearby")]
+    public async Task<ActionResult<List<PotholeResponse>>> GetNearby([FromQuery] NearbyPotholesQuery query)
+    {
+        // The driver's position as a map point. Longitude first again ( X = longitude, Y = latitude).
+        var driverPosition = GeometryFactory.CreatePoint(new Coordinate(query.Longitude, query.Latitude));
+
+        // Build and run the database query.
+        var potholes = await _db.Potholes
+
+            // Skip potholes that have expired (assumed repaired or gone).
+            .Where(p => p.Status != PotholeStatus.Expired)
+
+            /*
+             * Keep only potholes within th search radius. Entity Framework turns Distance(...)
+             * into SQL Server's STDistance. For a geography column the result is in METRES,
+             * which is why RadiusMeters can be compared to it directly.
+             * IMPORTANT: this only gives metres because SQL Server calculates it. Don't move this
+             * step into C# memory, where the same call would give an answer in degrees.
+             */
+            .Where(p => p.Location.Distance(driverPosition) <= query.RadiusMeters)
+
+            // nearest first
+            .OrderBy(potholes => potholes.Location.Distance(driverPosition))
+
+            // Never return more thn MaxNearbyResults rows.
+            .Take(MaxNearbyResults)
+
+            // Run the query now and bring the rows back as a list.
+            .ToListAsync();
+
+        // Convert each pothole to a PotholeResponse (latitude/longitude, readable status).
+        // Ok(...) replies "200 OK" with the list as JSON. An empty list is a valid anwer.
+        return Ok(potholes.Select(PotholeResponse.FromEntity).ToList());
+
+    }
+       
+
+
+
 
 }

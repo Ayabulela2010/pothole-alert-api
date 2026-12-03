@@ -46,6 +46,11 @@ public class PotholesController : ControllerBase
      */
     private const int MaxNearbyResults = 50;
 
+    // how far (in degrees) a pothole's heading may differ from the driver's heading
+    // and still count as "same direction". 45 allows for GPS noise and gentle bends,
+    // while still excluding oncoming traffic (about 180 degrees) and cross streets (about 90 degrees).
+    private const double HeadingToleranceDegrees = 45.0;
+
     /*
      * Our link to the database. "readonly" mean it is set once, in the constructor, and never changed.
      * The leading underscore is a common naming habit for private fields.
@@ -127,8 +132,9 @@ public class PotholesController : ControllerBase
         // The driver's position as a map point. Longitude first again ( X = longitude, Y = latitude).
         var driverPosition = GeometryFactory.CreatePoint(new Coordinate(query.Longitude, query.Latitude));
 
-        // Build and run the database query.
-        var potholes = await _db.Potholes
+        // CHANGED: we now build the query in stages. Nothing runs against the database until
+        // ToListAsync() at the bottom, so we can add the heading filter only when it's needed.
+        var potholesQuery = _db.Potholes
 
             // Skip potholes that have expired (assumed repaired or gone).
             .Where(p => p.Status != PotholeStatus.Expired)
@@ -140,20 +146,31 @@ public class PotholesController : ControllerBase
              * IMPORTANT: this only gives metres because SQL Server calculates it. Don't move this
              * step into C# memory, where the same call would give an answer in degrees.
              */
-            .Where(p => p.Location.Distance(driverPosition) <= query.RadiusMeters)
+            .Where(p => p.Location.Distance(driverPosition) <= query.RadiusMeters);
 
-            // nearest first
-            .OrderBy(potholes => potholes.Location.Distance(driverPosition))
+            // NEW: only filter by direction if the app told us which way the driver is heading.
+            if (query.HeadingDegrees.HasValue)
+            {
+                // Copy into a plain local variable so the database query can use it as a simple value.
+                var heading = query.HeadingDegrees.Value;
 
-            // Never return more thn MaxNearbyResults rows.
-            .Take(MaxNearbyResults)
+                potholesQuery = potholesQuery.Where(p =>
 
-            // Run the query now and bring the rows back as a list.
-            .ToListAsync();
+                    // A pothole with no recorded heading is always included (we can't tell its direction)...
+                    // ...or its heading differs from the driver's by at most the tolerance...
+                    // ...or the difference is almost a full circle. This handles the wrap-around:
+                    // 350 and 10 differ by 340 on paper, but they are only 20 degrees apart in reality.
+                    p.HeadingDegrees == null || Math.Abs(p.HeadingDegrees.Value - heading) <= HeadingToleranceDegrees || Math.Abs(p.HeadingDegrees.Value - heading) >= 360 - HeadingToleranceDegrees);
+            }
 
-        // Convert each pothole to a PotholeResponse (latitude/longitude, readable status).
-        // Ok(...) replies "200 OK" with the list as JSON. An empty list is a valid anwer.
-        return Ok(potholes.Select(PotholeResponse.FromEntity).ToList());
+            // Now add the ordering and the cap, and run the query.
+            var potholes = await potholesQuery
+                .OrderBy(p => p.Location.Distance(driverPosition))   // nearest first
+                .Take(MaxNearbyResults)                              // never more than 50 rows
+                .ToListAsync();                                      // run it now
+
+            // Convert to the response shape and reply "200 OK".
+            return Ok(potholes.Select(PotholeResponse.FromEntity).ToList());
 
     }
        

@@ -2,7 +2,7 @@
 
 An embeddable API that lets any app report potholes and warn drivers of potholes ahead.
 
-> **Status:** early design phase. Nothing is implemented yet.
+> **Status:** under development. Report, nearby, confirm and dismiss endpoints work, protected by API keys with per-client rate limits. Not yet deployed.
 
 ## Purpose
 
@@ -38,6 +38,36 @@ This project is **not** a Waze competitor or a navigation app. It is a pothole d
 | POST | `/v1/potholes/{id}/dismiss` | Vote: the pothole is gone |
 
 Every call carries an API key in the `X-API-Key` header.
+
+## Run it locally
+
+Requires the .NET SDK and SQL Server (Express is fine). Edit the `PotholeDb` connection string in `src/PotholeAlert.Api/appsettings.json` to point at your instance. Do not commit real credentials.
+
+```powershell
+# Create the database and tables
+dotnet ef database update --project src/PotholeAlert.Api
+
+# Register an app and get its API key (shown once, not stored)
+dotnet run --project src/PotholeAlert.Api -- create-client "My app" 60
+
+# Start the API (listens on http://localhost:5041)
+dotnet run --project src/PotholeAlert.Api
+
+# Ask for potholes near a point
+curl.exe -H "X-API-Key: pk_YOUR_KEY" "http://localhost:5041/v1/potholes/nearby?latitude=-26.2041&longitude=28.0473"
+```
+
+The last argument of `create-client` is the client's requests-per-minute limit (default 60).
+
+### Errors
+
+| Status | Meaning |
+|---|---|
+| 400 | The request failed validation (details in the response body) |
+| 401 | The `X-API-Key` header is missing or invalid |
+| 404 | No pothole with that id |
+| 409 | The pothole has expired and can no longer be confirmed or dismissed |
+| 429 | The client is over its requests-per-minute limit; see the `Retry-After` header |
 
 ## Tech stack (planned)
 

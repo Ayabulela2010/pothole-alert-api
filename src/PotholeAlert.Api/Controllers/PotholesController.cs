@@ -111,13 +111,46 @@ public class PotholesController : ControllerBase
         // Convert the saved pothole to the response shape (latitude/longitude instead of a Point)
         var response = PotholeResponse.FromEntity(pothole);
 
+
+        
         /*
          * Reply "201 Created", the standard answer when something new was created.
          * The first value is the address where the new pothole will be found. That address
          * doesn't exist yet; we build it in a later step. The second value is the response body.
          */
-        return Created($"/v1/potholes/{pothole.Id}", response);
+        // return Created($"/v1/potholes/{pothole.Id}", response);
+
+
+        // Changed: "CreatedAtAction" builds the address of the new pothole for us, using the 
+        // GetById method above. It replies "201 Created" and puts that address in a "Location" header.
+        // The address now really works, and it stays correct if we ever change the route.
+        return CreatedAtAction(nameof(GetById), new { id = pothole.Id }, response); 
     }
+
+    // Fetch pothole by its ID
+    /*
+     * "{id:guid}" is a route parameter. Whatever sit in that part of the address is passed
+     * into the method as "id". ":guid" is a constraint: this route only matches when the text
+     * really is a GUID. That also keeps it from clashing with /v1/potholes/nearby, because
+     * the word "nearby" is not a GUID.
+     */
+    [HttpGet("{id:guid}")]
+    public async Task<ActionResult<PotholeResponse>> GetById(Guid id)
+    {
+        // FindAsync looks a row up by its primary key (our Id column).
+        // It returns null when there is no such row.
+        var pothole = await _db.Potholes.FindAsync(id);
+
+        // No such pothole: reply "404 Not Found".
+        if (pothole is null)
+        {
+            return NotFound();
+        }
+
+        // Found it: reply "200 OK" with the pothole as a PotholeResponse.
+        return Ok(PotholeResponse.FromEntity(pothole));
+    }
+
 
     /*
      * [HttpGet("nearby")] answers GET requests to /v1/potholes/nearby.

@@ -55,6 +55,10 @@ public class PotholesController : ControllerBase
     // before its status changes from Reported to confirmed.
     private const int ConfirmationsNeeded = 1;
 
+    // The minimum number of dismissals before a pothole can expire.
+    // (It must also have MORE dismissals than confirmation)
+    private const int DismissalsToExpire = 2;
+
     /*
      * Our link to the database. "readonly" mean it is set once, in the constructor, and never changed.
      * The leading underscore is a common naming habit for private fields.
@@ -200,6 +204,48 @@ public class PotholesController : ControllerBase
         await _db.SaveChangesAsync();
 
         // Reply "200 Ok" with the updated pothole.
+        return Ok(PotholeResponse.FromEntity(pothole));
+    }
+
+    // A driver says a pothole is gone.
+    // POST /v1/potholes/{id}/dismiss. Like confirm, there is no body: the address says
+    // which pothole and what the driver is saying.
+    [HttpPost("{id:guid}/dismiss")]
+    public async Task<ActionResult<PotholeResponse>> Dismiss(Guid id)
+    {
+        // Look the pothole up: EF tracks it so it can detect our changes
+        var pothole = await _db.Potholes.FindAsync(id);
+
+        // No such pothole: "404 Not Found".
+        if (pothole is null)
+        {
+            return NotFound();
+        }
+
+        // Already expired: there is nothing left to dismiss, so reply "409 Conflict".
+        if (pothole.Status == PotholeStatus.Expired)
+        {
+            return Problem(
+                title: "Pothole has already expired",
+                detail: "This pothole has already been marked as gone.",
+                statusCode: StatusCodes.Status409Conflict);
+        }
+
+        // Count the dismissal.
+        pothole.DismissCount += 1;
+
+        // Expire it when BOTH are true:
+        //  1. it has at least DismissalsToExpire dismissals, and
+        //  2. dismissals outnumber confirmations (majority wins).
+        if (pothole.DismissCount >= DismissalsToExpire && pothole.DismissCount > pothole.ConfirmCount)
+        {
+            pothole.Status = PotholeStatus.Expired;
+        }
+
+        // Save the changes (an UPDATE of DismissCount and maybe Status).
+        await _db.SaveChangesAsync();
+
+        // Reply "200 OK" with the updated pothole.
         return Ok(PotholeResponse.FromEntity(pothole));
     }
 

@@ -5,6 +5,9 @@ using PotholeAlert.Api.Data;
 using PotholeAlert.Api.Dtos;
 using PotholeAlert.Api.Models;
 
+// CHANGED: gives us PotholeRules.
+using PotholeAlert.Api.Rules;
+
 namespace PotholeAlert.Api.Controllers;
 
 [ApiController]
@@ -14,21 +17,9 @@ public class PotholesController : ControllerBase
     // GPS coordinate system 4326 (WGS 84); this factory labels our map points with it.
     private static readonly GeometryFactory GeometryFactory = new GeometryFactory(new PrecisionModel(), 4326);
 
-    // The most potholes one "nearby" request may return.
+    // The most potholes one "nearby" request may return. This limits what the API sends back,
+    // so it stays here; the pothole rules live in PotholeRules.
     private const int MaxNearbyResults = 50;
-
-    // How far (degrees) two headings may differ and still count as "the same direction".
-    private const double HeadingToleranceDegrees = 45.0;
-
-    // Confirmations (beyond the reporter) needed to change a pothole from Reported to Confirmed.
-    private const int ConfirmationsNeeded = 1;
-
-    // Minimum dismissals before a pothole can expire (it must also have more dismissals than confirmations).
-    private const int DismissalsToExpire = 2;
-
-    // NEW: a new report within this many metres of an existing pothole (and heading the same
-    // way) is treated as the same pothole, not a new one.
-    private const double MergeRadiusMeters = 15.0;
 
     private readonly PotholeDbContext _db;
 
@@ -37,7 +28,7 @@ public class PotholesController : ControllerBase
         _db = db;
     }
 
-    // ---------------- Report a pothole (CHANGED: now merges duplicates) ----------------
+    // ---------------- Report a pothole (merges duplicates) ----------------
     [HttpPost]
     public async Task<ActionResult<PotholeResponse>> Create(CreatePotholeRequest request)
     {
@@ -46,35 +37,33 @@ public class PotholesController : ControllerBase
         // The reported position as a map point (X = longitude, Y = latitude).
         var location = GeometryFactory.CreatePoint(new Coordinate(request.Longitude, request.Latitude));
 
-        // NEW: find existing, non-expired potholes within the merge radius, nearest first.
-        // SQL Server does the distance calculation (in metres) and uses the spatial index.
+        // Find existing, non-expired potholes within the merge radius, nearest first.
+        // CHANGED: the radius now comes from PotholeRules.
         var candidates = await _db.Potholes
             .Where(p => p.Status != PotholeStatus.Expired)
-            .Where(p => p.Location.Distance(location) <= MergeRadiusMeters)
+            .Where(p => p.Location.Distance(location) <= PotholeRules.MergeRadiusMeters)
             .OrderBy(p => p.Location.Distance(location))
             .ToListAsync();
 
-        // NEW: from those candidates, take the nearest one whose heading is compatible.
-        // This check runs in C# (not SQL) because the list is tiny. FirstOrDefault gives null if none match.
-        var existing = candidates.FirstOrDefault(p => HeadingsMatch(p.HeadingDegrees, request.HeadingDegrees));
+        // Take the nearest candidate whose heading is compatible.
+        // CHANGED: the heading comparison is now PotholeRules.HeadingsMatch.
+        var existing = candidates.FirstOrDefault(p => PotholeRules.HeadingsMatch(p.HeadingDegrees, request.HeadingDegrees));
 
-        // NEW: a match means this report is another sighting of a pothole we already know.
         if (existing is not null)
         {
-            // Count it as a confirmation (also refreshes LastConfirmedAt and may promote it to Confirmed).
-            ApplyConfirmation(existing);
+            // CHANGED: count it as a confirmation using the shared rule (and the time we captured above).
+            PotholeRules.ApplyConfirmation(existing, now);
 
             // If the existing pothole had no heading but this report has one, keep it.
-            // "??=" means "assign only if the left side is currently null".
             existing.HeadingDegrees ??= request.HeadingDegrees;
 
             await _db.SaveChangesAsync();
 
-            // "200 OK" (not 201): nothing new was created; we return the pothole it merged into.
+            // "200 OK" (not 201): nothing new was created.
             return Ok(PotholeResponse.FromEntity(existing));
         }
 
-        // No match: create a brand-new pothole, exactly as before.
+        // No match: create a brand-new pothole.
         var pothole = new Pothole
         {
             Location = location,
@@ -105,7 +94,7 @@ public class PotholesController : ControllerBase
         return Ok(PotholeResponse.FromEntity(pothole));
     }
 
-    // ---------------- A driver confirms "it is still there" (CHANGED: uses ApplyConfirmation) ----------------
+    // ---------------- A driver confirms "it is still there" ----------------
     [HttpPost("{id:guid}/confirm")]
     public async Task<ActionResult<PotholeResponse>> Confirm(Guid id)
     {
@@ -125,8 +114,8 @@ public class PotholesController : ControllerBase
                 statusCode: StatusCodes.Status409Conflict);
         }
 
-        // CHANGED: the add-1 / update-time / promote logic now lives in one helper (below).
-        ApplyConfirmation(pothole);
+        // CHANGED: apply the shared rule, passing the current time.
+        PotholeRules.ApplyConfirmation(pothole, DateTime.UtcNow);
 
         await _db.SaveChangesAsync();
         return Ok(PotholeResponse.FromEntity(pothole));
@@ -151,19 +140,14 @@ public class PotholesController : ControllerBase
                 statusCode: StatusCodes.Status409Conflict);
         }
 
-        pothole.DismissCount += 1;
-
-        // Expire it when it has enough dismissals AND dismissals outnumber confirmations.
-        if (pothole.DismissCount >= DismissalsToExpire && pothole.DismissCount > pothole.ConfirmCount)
-        {
-            pothole.Status = PotholeStatus.Expired;
-        }
+        // CHANGED: the count-and-maybe-expire logic is now one call to the shared rule.
+        PotholeRules.ApplyDismissal(pothole);
 
         await _db.SaveChangesAsync();
         return Ok(PotholeResponse.FromEntity(pothole));
     }
 
-    // ---------------- Find potholes near a position (unchanged) ----------------
+    // ---------------- Find potholes near a position ----------------
     [HttpGet("nearby")]
     public async Task<ActionResult<List<PotholeResponse>>> GetNearby([FromQuery] NearbyPotholesQuery query)
     {
@@ -178,10 +162,13 @@ public class PotholesController : ControllerBase
         {
             var heading = query.HeadingDegrees.Value;
 
+            // CHANGED: the tolerance now comes from PotholeRules. This filter must stay written out here
+            // (not call HeadingsMatch) because it has to be translated into SQL, and SQL Server
+            // can't run our C# method.
             potholesQuery = potholesQuery.Where(p =>
                 p.HeadingDegrees == null
-                || Math.Abs(p.HeadingDegrees.Value - heading) <= HeadingToleranceDegrees
-                || Math.Abs(p.HeadingDegrees.Value - heading) >= 360 - HeadingToleranceDegrees);
+                || Math.Abs(p.HeadingDegrees.Value - heading) <= PotholeRules.HeadingToleranceDegrees
+                || Math.Abs(p.HeadingDegrees.Value - heading) >= 360 - PotholeRules.HeadingToleranceDegrees);
         }
 
         var potholes = await potholesQuery
@@ -190,38 +177,5 @@ public class PotholesController : ControllerBase
             .ToListAsync();
 
         return Ok(potholes.Select(PotholeResponse.FromEntity).ToList());
-    }
-
-    // ---------------- NEW: helper methods used by the endpoints above ----------------
-
-    // Records one more confirmation on a pothole (it does NOT save to the database).
-    // "private static" = only usable inside this class, and it needs no controller instance.
-    private static void ApplyConfirmation(Pothole pothole)
-    {
-        // Count it and record when it happened (UTC).
-        pothole.ConfirmCount += 1;
-        pothole.LastConfirmedAt = DateTime.UtcNow;
-
-        // Promote it from Reported to Confirmed once it has enough confirmations.
-        if (pothole.Status == PotholeStatus.Reported && pothole.ConfirmCount >= ConfirmationsNeeded)
-        {
-            pothole.Status = PotholeStatus.Confirmed;
-        }
-    }
-
-    // True when two headings point roughly the same way. A missing heading (null) matches anything,
-    // because with no direction recorded we can't say they differ.
-    private static bool HeadingsMatch(double? first, double? second)
-    {
-        if (first is null || second is null)
-        {
-            return true;
-        }
-
-        // The size of the gap between the headings.
-        var difference = Math.Abs(first.Value - second.Value);
-
-        // Close on the dial, or close across the wrap-around (350 and 10 are only 20 apart).
-        return difference <= HeadingToleranceDegrees || difference >= 360 - HeadingToleranceDegrees;
     }
 }

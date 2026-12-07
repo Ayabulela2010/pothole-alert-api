@@ -24,7 +24,6 @@ public class ApiFactory : WebApplicationFactory<Program>
         Environment.SetEnvironmentVariable("ConnectionStrings__PotholeDb", TestConnectionString);
 
         // Create the test database if it doesn't exist and apply all migrations (tables and spatial index).
-        // "Services" is the API's service container; a "scope" gives us a database context.
         using var scope = Services.CreateScope();
         scope.ServiceProvider.GetRequiredService<PotholeDbContext>().Database.Migrate();
     }
@@ -35,7 +34,6 @@ public class ApiFactory : WebApplicationFactory<Program>
         using var scope = Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<PotholeDbContext>();
 
-        // ExecuteDelete runs "DELETE FROM table" directly, without loading rows first.
         db.Potholes.ExecuteDelete();
         db.ApiClients.ExecuteDelete();
     }
@@ -49,6 +47,16 @@ public class ApiFactory : WebApplicationFactory<Program>
 
         var (_, key) = await ApiClientRegistrar.CreateAsync(db, name, requestsPerMinute);
         return key;
+    }
+
+    // NEW: switches every client in the test database off (IsActive = false), like an admin blocking them.
+    // ExecuteUpdate runs one "UPDATE ... SET IsActive = 0" statement directly in the database.
+    public void DeactivateAllApiClients()
+    {
+        using var scope = Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<PotholeDbContext>();
+
+        db.ApiClients.ExecuteUpdate(setters => setters.SetProperty(c => c.IsActive, false));
     }
 
     // An HTTP client talking to the in-memory API, with the X-API-Key header already set on every request.

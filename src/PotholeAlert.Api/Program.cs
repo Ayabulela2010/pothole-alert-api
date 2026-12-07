@@ -100,3 +100,7 @@ app.MapControllers();
 
 // Start the web server and keep running until the program is stopped.
 app.Run();
+
+// Lets the test project refer to this program by name (WebApplicationFactory<Program>).
+// Programs written with top-level statements are hidden from other projects until we declare this.
+public partial class Program { }

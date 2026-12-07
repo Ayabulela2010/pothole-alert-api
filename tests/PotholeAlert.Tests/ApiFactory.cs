@@ -23,6 +23,9 @@ public class ApiFactory : WebApplicationFactory<Program>
         // (ConnectionStrings:PotholeDb). We set it BEFORE touching Services, which is what starts the API.
         Environment.SetEnvironmentVariable("ConnectionStrings__PotholeDb", TestConnectionString);
 
+        // Keep test output readable: show only warnings and errors from EF Core (hides the SQL logging).
+        Environment.SetEnvironmentVariable("Logging__LogLevel__Microsoft.EntityFrameworkCore", "Warning");
+
         // Create the test database if it doesn't exist and apply all migrations (tables and spatial index).
         using var scope = Services.CreateScope();
         scope.ServiceProvider.GetRequiredService<PotholeDbContext>().Database.Migrate();

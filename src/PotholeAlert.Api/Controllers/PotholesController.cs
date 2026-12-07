@@ -1,228 +1,148 @@
-﻿// ControllerBase, [ApiController], [Route], [HttpPost], and ActionResult come from here.
-using Microsoft.AspNetCore.Mvc;
-
-// provides ToListAsync() and the other async database helpers.
+﻿using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
-
-// Provides Coordinate, GeometryFactory and PrecisionModel, used to build the map point.
 using NetTopologySuite.Geometries;
-
-// The database context, the request/response classes and th entity.
 using PotholeAlert.Api.Data;
 using PotholeAlert.Api.Dtos;
 using PotholeAlert.Api.Models;
-using System.Collections.Generic;
-using System.Threading.Tasks;
 
 namespace PotholeAlert.Api.Controllers;
 
-/*
- * [ApiController] switches on API behaviour. The one we rely on: if the incoming data breaks a rule
- * we declared (a missing "required" field, or a latitude outside -90..90), ASP.NET automatically
- * replies "400 Bad Request" with an explanation, and our method below never runs.
- */
 [ApiController]
-
-// Every action in this class lives under the address /v1/potholes.
 [Route("v1/potholes")]
-
-/*
- * "ControllerBase" is the standard base class for API controllers. it gives us helpers
- * such as Created(...). (Don't use "Controller": that one adds features for web pages.)
- */
 public class PotholesController : ControllerBase
 {
-    /*
-     * GPS coordinates use a coordinate system with the ID 4326 (known as WGS 84).
-     * A GeometryFactory creates map shapes that are labelled with that system.
-     * "static readonly" means we create it once and share it, and nothing can replace it.
-     * PrecisionModel() = keep full decimal precision.
-     */
+    // GPS coordinate system 4326 (WGS 84); this factory labels our map points with it.
     private static readonly GeometryFactory GeometryFactory = new GeometryFactory(new PrecisionModel(), 4326);
 
-    /*
-     * The most potholes one "nearby" request may return. "const" = a fixed value that never changes.
-     * It stops a single request from pulling back thousands of rows.
-     */
+    // The most potholes one "nearby" request may return.
     private const int MaxNearbyResults = 50;
 
-    // how far (in degrees) a pothole's heading may differ from the driver's heading
-    // and still count as "same direction". 45 allows for GPS noise and gentle bends,
-    // while still excluding oncoming traffic (about 180 degrees) and cross streets (about 90 degrees).
+    // How far (degrees) two headings may differ and still count as "the same direction".
     private const double HeadingToleranceDegrees = 45.0;
 
-    // How many confirmation (from drivers othe than the reporter) a pothole needs 
-    // before its status changes from Reported to confirmed.
+    // Confirmations (beyond the reporter) needed to change a pothole from Reported to Confirmed.
     private const int ConfirmationsNeeded = 1;
 
-    // The minimum number of dismissals before a pothole can expire.
-    // (It must also have MORE dismissals than confirmation)
+    // Minimum dismissals before a pothole can expire (it must also have more dismissals than confirmations).
     private const int DismissalsToExpire = 2;
 
-    /*
-     * Our link to the database. "readonly" mean it is set once, in the constructor, and never changed.
-     * The leading underscore is a common naming habit for private fields.
-     */
+    // NEW: a new report within this many metres of an existing pothole (and heading the same
+    // way) is treated as the same pothole, not a new one.
+    private const double MergeRadiusMeters = 15.0;
+
     private readonly PotholeDbContext _db;
 
-    /*
-     * Constructor. We never create this controller ourselves: for each request, ASP.NET creates it
-     * and sees that it needs a PotholeDbContext. It knows how to build one, because Program.cs
-     * registered it with AddDbContext, so it supplies one here ("dependency injection")
-     */
     public PotholesController(PotholeDbContext db)
     {
         _db = db;
     }
 
-    /*
-     * [HttpPost] means this method answers POST requests to /v1/potholes.
-     * "async Task<...>" means the method can wait for the database without blocking the server
-     * from handling other request in the meantime. Every "await" inside is such a wait.
-     * ActionResult<PotholeResponse> means: reply with either a PotholeResponse or an HTTP status.
-     * "request" is filled in automatically from the JSON body the app sent.
-     */
+    // ---------------- Report a pothole (CHANGED: now merges duplicates) ----------------
     [HttpPost]
     public async Task<ActionResult<PotholeResponse>> Create(CreatePotholeRequest request)
     {
-        // Capture one timestamp (UTC) so CreatedAt and LastConfirmedAt are identical for a new pothole.
         var now = DateTime.UtcNow;
 
-        // Build the database object from the request.
+        // The reported position as a map point (X = longitude, Y = latitude).
+        var location = GeometryFactory.CreatePoint(new Coordinate(request.Longitude, request.Latitude));
+
+        // NEW: find existing, non-expired potholes within the merge radius, nearest first.
+        // SQL Server does the distance calculation (in metres) and uses the spatial index.
+        var candidates = await _db.Potholes
+            .Where(p => p.Status != PotholeStatus.Expired)
+            .Where(p => p.Location.Distance(location) <= MergeRadiusMeters)
+            .OrderBy(p => p.Location.Distance(location))
+            .ToListAsync();
+
+        // NEW: from those candidates, take the nearest one whose heading is compatible.
+        // This check runs in C# (not SQL) because the list is tiny. FirstOrDefault gives null if none match.
+        var existing = candidates.FirstOrDefault(p => HeadingsMatch(p.HeadingDegrees, request.HeadingDegrees));
+
+        // NEW: a match means this report is another sighting of a pothole we already know.
+        if (existing is not null)
+        {
+            // Count it as a confirmation (also refreshes LastConfirmedAt and may promote it to Confirmed).
+            ApplyConfirmation(existing);
+
+            // If the existing pothole had no heading but this report has one, keep it.
+            // "??=" means "assign only if the left side is currently null".
+            existing.HeadingDegrees ??= request.HeadingDegrees;
+
+            await _db.SaveChangesAsync();
+
+            // "200 OK" (not 201): nothing new was created; we return the pothole it merged into.
+            return Ok(PotholeResponse.FromEntity(existing));
+        }
+
+        // No match: create a brand-new pothole, exactly as before.
         var pothole = new Pothole
         {
-            /*
-             * IMPORTANT: Coordinate takes (X, Y), and X is LONGITUDE and Y is LATITUDE.
-             * That is why longitude comes first here.
-             */
-            Location = GeometryFactory.CreatePoint(new Coordinate(request.Longitude, request.Latitude)),
-
-            // Copied as-is (may be null if the app didn't send a heading).
+            Location = location,
             HeadingDegrees = request.HeadingDegrees,
-
-            // A new report always starts as Reported with 0 confirmations.
-            // We set these ourselves, so a calller can never choose them.
             Status = PotholeStatus.Reported,
             ConfirmCount = 0,
-
-            // The report counts as the first sighting, so both times start as "now"
             CreatedAt = now,
             LastConfirmedAt = now
         };
 
-        // Tell Entity Framework "this is a new row". This is also when it gives the pothole its Id.
         _db.Potholes.Add(pothole);
-
-        // Actually write it to SQL Server (an INSERT). Nothing is saved until this line runs.
         await _db.SaveChangesAsync();
 
-        // Convert the saved pothole to the response shape (latitude/longitude instead of a Point)
-        var response = PotholeResponse.FromEntity(pothole);
-
-
-
-        /*
-         * Reply "201 Created", the standard answer when something new was created.
-         * The first value is the address where the new pothole will be found. That address
-         * doesn't exist yet; we build it in a later step. The second value is the response body.
-         */
-        // return Created($"/v1/potholes/{pothole.Id}", response);
-
-
-        // Changed: "CreatedAtAction" builds the address of the new pothole for us, using the 
-        // GetById method above. It replies "201 Created" and puts that address in a "Location" header.
-        // The address now really works, and it stays correct if we ever change the route.
-        return CreatedAtAction(nameof(GetById), new { id = pothole.Id }, response);
+        return CreatedAtAction(nameof(GetById), new { id = pothole.Id }, PotholeResponse.FromEntity(pothole));
     }
 
-    // Fetch pothole by its ID
-    /*
-     * "{id:guid}" is a route parameter. Whatever sit in that part of the address is passed
-     * into the method as "id". ":guid" is a constraint: this route only matches when the text
-     * really is a GUID. That also keeps it from clashing with /v1/potholes/nearby, because
-     * the word "nearby" is not a GUID.
-     */
+    // ---------------- Fetch one pothole by its id ----------------
     [HttpGet("{id:guid}")]
     public async Task<ActionResult<PotholeResponse>> GetById(Guid id)
     {
-        // FindAsync looks a row up by its primary key (our Id column).
-        // It returns null when there is no such row.
         var pothole = await _db.Potholes.FindAsync(id);
 
-        // No such pothole: reply "404 Not Found".
         if (pothole is null)
         {
             return NotFound();
         }
 
-        // Found it: reply "200 OK" with the pothole as a PotholeResponse.
         return Ok(PotholeResponse.FromEntity(pothole));
     }
 
-    // Driver confirms its still there.
-
-    //POST /v1/potholes/{id}/confirm. There is no request body: the id in the address
-    // says which pothole, and the word "confirm" says what the driver is doing.
+    // ---------------- A driver confirms "it is still there" (CHANGED: uses ApplyConfirmation) ----------------
     [HttpPost("{id:guid}/confirm")]
     public async Task<ActionResult<PotholeResponse>> Confirm(Guid id)
     {
-        // Look the pothole up by its primary key. EF now TRACKS this object:
-        // it remembers the original values, so it can tell what we change.
         var pothole = await _db.Potholes.FindAsync(id);
 
-        // No such pothole: reply "404 Not Found"
         if (pothole is null)
         {
             return NotFound();
         }
 
-        /*
-         * An expired pothole can't be confirmed. Reply "409 Conflict" (the request clashes with
-         * the pothole's current state) with a short explaination. A driver who still sees it can report it again as a new pothole.
-         */
+        // An expired pothole can't be confirmed: "409 Conflict".
         if (pothole.Status == PotholeStatus.Expired)
         {
             return Problem(
                 title: "Pothole has expired",
                 detail: "This pothole has expired and can no longer be confirmed. Report it again if it is still there.",
-                statusCode: StatusCodes.Status409Conflict
-                );
+                statusCode: StatusCodes.Status409Conflict);
         }
 
-        // Count the confirmation and record when it happend (UTC).
-        pothole.ConfirmCount += 1;
-        pothole.LastConfirmedAt = DateTime.UtcNow;
+        // CHANGED: the add-1 / update-time / promote logic now lives in one helper (below).
+        ApplyConfirmation(pothole);
 
-        // Promote it: if it is still only Reported and has enough confirmations, it becomes Confirmed.
-        if (pothole.Status == PotholeStatus.Reported && pothole.ConfirmCount >= ConfirmationsNeeded)
-        {
-            pothole.Status = PotholeStatus.Confirmed;
-        }
-
-        // Save. Because EF was tracking the object, it works out whci columns changed
-        // and writes an UPDATE for just those (ConfirmCount, LastConfirmedAt, maybe Status)
         await _db.SaveChangesAsync();
-
-        // Reply "200 Ok" with the updated pothole.
         return Ok(PotholeResponse.FromEntity(pothole));
     }
 
-    // A driver says a pothole is gone.
-    // POST /v1/potholes/{id}/dismiss. Like confirm, there is no body: the address says
-    // which pothole and what the driver is saying.
+    // ---------------- A driver says "it is gone" ----------------
     [HttpPost("{id:guid}/dismiss")]
     public async Task<ActionResult<PotholeResponse>> Dismiss(Guid id)
     {
-        // Look the pothole up: EF tracks it so it can detect our changes
         var pothole = await _db.Potholes.FindAsync(id);
 
-        // No such pothole: "404 Not Found".
         if (pothole is null)
         {
             return NotFound();
         }
 
-        // Already expired: there is nothing left to dismiss, so reply "409 Conflict".
         if (pothole.Status == PotholeStatus.Expired)
         {
             return Problem(
@@ -231,82 +151,77 @@ public class PotholesController : ControllerBase
                 statusCode: StatusCodes.Status409Conflict);
         }
 
-        // Count the dismissal.
         pothole.DismissCount += 1;
 
-        // Expire it when BOTH are true:
-        //  1. it has at least DismissalsToExpire dismissals, and
-        //  2. dismissals outnumber confirmations (majority wins).
+        // Expire it when it has enough dismissals AND dismissals outnumber confirmations.
         if (pothole.DismissCount >= DismissalsToExpire && pothole.DismissCount > pothole.ConfirmCount)
         {
             pothole.Status = PotholeStatus.Expired;
         }
 
-        // Save the changes (an UPDATE of DismissCount and maybe Status).
         await _db.SaveChangesAsync();
-
-        // Reply "200 OK" with the updated pothole.
         return Ok(PotholeResponse.FromEntity(pothole));
     }
 
-
-    /*
-     * [HttpGet("nearby")] answers GET requests to /v1/potholes/nearby.
-     * [FromQuery] says "fill the query object from the address (?latitude=...&longitude=...)".
-     * It it required here because, with [ApiController], complex objects are read from the  request
-     * body by default, and a GET request has no body.
-     * The return type is a list of potholeResponse (possibly an empty list).
-     */
+    // ---------------- Find potholes near a position (unchanged) ----------------
     [HttpGet("nearby")]
     public async Task<ActionResult<List<PotholeResponse>>> GetNearby([FromQuery] NearbyPotholesQuery query)
     {
-        // The driver's position as a map point. Longitude first again ( X = longitude, Y = latitude).
         var driverPosition = GeometryFactory.CreatePoint(new Coordinate(query.Longitude, query.Latitude));
 
-        // CHANGED: we now build the query in stages. Nothing runs against the database until
-        // ToListAsync() at the bottom, so we can add the heading filter only when it's needed.
         var potholesQuery = _db.Potholes
-
-            // Skip potholes that have expired (assumed repaired or gone).
             .Where(p => p.Status != PotholeStatus.Expired)
-
-            /*
-             * Keep only potholes within th search radius. Entity Framework turns Distance(...)
-             * into SQL Server's STDistance. For a geography column the result is in METRES,
-             * which is why RadiusMeters can be compared to it directly.
-             * IMPORTANT: this only gives metres because SQL Server calculates it. Don't move this
-             * step into C# memory, where the same call would give an answer in degrees.
-             */
             .Where(p => p.Location.Distance(driverPosition) <= query.RadiusMeters);
 
-            // NEW: only filter by direction if the app told us which way the driver is heading.
-            if (query.HeadingDegrees.HasValue)
-            {
-                // Copy into a plain local variable so the database query can use it as a simple value.
-                var heading = query.HeadingDegrees.Value;
+        // Only filter by direction if the app told us which way the driver is heading.
+        if (query.HeadingDegrees.HasValue)
+        {
+            var heading = query.HeadingDegrees.Value;
 
-                potholesQuery = potholesQuery.Where(p =>
+            potholesQuery = potholesQuery.Where(p =>
+                p.HeadingDegrees == null
+                || Math.Abs(p.HeadingDegrees.Value - heading) <= HeadingToleranceDegrees
+                || Math.Abs(p.HeadingDegrees.Value - heading) >= 360 - HeadingToleranceDegrees);
+        }
 
-                    // A pothole with no recorded heading is always included (we can't tell its direction)...
-                    // ...or its heading differs from the driver's by at most the tolerance...
-                    // ...or the difference is almost a full circle. This handles the wrap-around:
-                    // 350 and 10 differ by 340 on paper, but they are only 20 degrees apart in reality.
-                    p.HeadingDegrees == null || Math.Abs(p.HeadingDegrees.Value - heading) <= HeadingToleranceDegrees || Math.Abs(p.HeadingDegrees.Value - heading) >= 360 - HeadingToleranceDegrees);
-            }
+        var potholes = await potholesQuery
+            .OrderBy(p => p.Location.Distance(driverPosition))
+            .Take(MaxNearbyResults)
+            .ToListAsync();
 
-            // Now add the ordering and the cap, and run the query.
-            var potholes = await potholesQuery
-                .OrderBy(p => p.Location.Distance(driverPosition))   // nearest first
-                .Take(MaxNearbyResults)                              // never more than 50 rows
-                .ToListAsync();                                      // run it now
-
-            // Convert to the response shape and reply "200 OK".
-            return Ok(potholes.Select(PotholeResponse.FromEntity).ToList());
-
+        return Ok(potholes.Select(PotholeResponse.FromEntity).ToList());
     }
-       
 
+    // ---------------- NEW: helper methods used by the endpoints above ----------------
 
+    // Records one more confirmation on a pothole (it does NOT save to the database).
+    // "private static" = only usable inside this class, and it needs no controller instance.
+    private static void ApplyConfirmation(Pothole pothole)
+    {
+        // Count it and record when it happened (UTC).
+        pothole.ConfirmCount += 1;
+        pothole.LastConfirmedAt = DateTime.UtcNow;
 
+        // Promote it from Reported to Confirmed once it has enough confirmations.
+        if (pothole.Status == PotholeStatus.Reported && pothole.ConfirmCount >= ConfirmationsNeeded)
+        {
+            pothole.Status = PotholeStatus.Confirmed;
+        }
+    }
 
+    // True when two headings point roughly the same way. A missing heading (null) matches anything,
+    // because with no direction recorded we can't say they differ.
+    private static bool HeadingsMatch(double? first, double? second)
+    {
+        if (first is null || second is null)
+        {
+            return true;
+        }
+
+        // The size of the gap between the headings.
+        var difference = Math.Abs(first.Value - second.Value);
+
+        // Close on the dial, or close across the wrap-around (350 and 10 are only 20 apart).
+        return difference <= HeadingToleranceDegrees || difference >= 360 - HeadingToleranceDegrees;
+    }
 }

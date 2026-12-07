@@ -32,6 +32,11 @@ public class Pothole
     // How many drivers have said "it is still there", A whole number starting from 0;
     public int ConfirmCount { get; set; }
 
+    // How many drivers gave said "it is gone". A whole number, starting at 0.
+    // Later, when enough drivers dismiss a pothole, it will be marked Expired
+    // (that logic is written later)
+    public int DismissCount { get; set; }
+
     // When the first report arrives. We will always store UTC, a single worldwide time standard, so South African time zones don't cause confusion
     public DateTime CreatedAt { get; set; }
 

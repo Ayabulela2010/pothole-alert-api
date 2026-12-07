@@ -17,7 +17,7 @@ partial class PotholeDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261201232106_InitialCreate";
+    public override string LastMigrationId => "20261207060809_AddDismissCount";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -39,6 +39,9 @@ partial class PotholeDbContextModelSnapshot : ModelSnapshot
 
                 b.Property<DateTime>("CreatedAt")
                     .HasColumnType("datetime2");
+
+                b.Property<int>("DismissCount")
+                    .HasColumnType("int");
 
                 b.Property<double?>("HeadingDegrees")
                     .HasColumnType("float");

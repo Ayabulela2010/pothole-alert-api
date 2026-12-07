@@ -35,6 +35,9 @@ public class PotholeResponse
     // How many drivers have confirmed it is still there.
     public int ConfirmCount { get; set; }
 
+    // How many drivers have said it is gone.
+    public int DismissCount { get; set; }
+
     // When it was first reported, and when it was last confirmed both UTC.
     public DateTime CreatedAt { get; set; }
     public DateTime LastConfirmedAt { get; set; }
@@ -59,6 +62,7 @@ public class PotholeResponse
             HeadingDegrees = pothole.HeadingDegrees,
             Status = pothole.Status,
             ConfirmCount = pothole.ConfirmCount,
+            DismissCount = pothole.DismissCount,
             CreatedAt = pothole.CreatedAt,
             LastConfirmedAt = pothole.LastConfirmedAt
         };

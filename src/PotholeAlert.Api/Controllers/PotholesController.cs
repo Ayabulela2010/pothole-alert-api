@@ -51,6 +51,10 @@ public class PotholesController : ControllerBase
     // while still excluding oncoming traffic (about 180 degrees) and cross streets (about 90 degrees).
     private const double HeadingToleranceDegrees = 45.0;
 
+    // How many confirmation (from drivers othe than the reporter) a pothole needs 
+    // before its status changes from Reported to confirmed.
+    private const int ConfirmationsNeeded = 1;
+
     /*
      * Our link to the database. "readonly" mean it is set once, in the constructor, and never changed.
      * The leading underscore is a common naming habit for private fields.
@@ -112,7 +116,7 @@ public class PotholesController : ControllerBase
         var response = PotholeResponse.FromEntity(pothole);
 
 
-        
+
         /*
          * Reply "201 Created", the standard answer when something new was created.
          * The first value is the address where the new pothole will be found. That address
@@ -124,7 +128,7 @@ public class PotholesController : ControllerBase
         // Changed: "CreatedAtAction" builds the address of the new pothole for us, using the 
         // GetById method above. It replies "201 Created" and puts that address in a "Location" header.
         // The address now really works, and it stays correct if we ever change the route.
-        return CreatedAtAction(nameof(GetById), new { id = pothole.Id }, response); 
+        return CreatedAtAction(nameof(GetById), new { id = pothole.Id }, response);
     }
 
     // Fetch pothole by its ID
@@ -148,6 +152,54 @@ public class PotholesController : ControllerBase
         }
 
         // Found it: reply "200 OK" with the pothole as a PotholeResponse.
+        return Ok(PotholeResponse.FromEntity(pothole));
+    }
+
+    // Driver confirms its still there.
+
+    //POST /v1/potholes/{id}/confirm. There is no request body: the id in the address
+    // says which pothole, and the word "confirm" says what the driver is doing.
+    [HttpPost("{id:guid}/confirm")]
+    public async Task<ActionResult<PotholeResponse>> Confirm(Guid id)
+    {
+        // Look the pothole up by its primary key. EF now TRACKS this object:
+        // it remembers the original values, so it can tell what we change.
+        var pothole = await _db.Potholes.FindAsync(id);
+
+        // No such pothole: reply "404 Not Found"
+        if (pothole is null)
+        {
+            return NotFound();
+        }
+
+        /*
+         * An expired pothole can't be confirmed. Reply "409 Conflict" (the request clashes with
+         * the pothole's current state) with a short explaination. A driver who still sees it can report it again as a new pothole.
+         */
+        if (pothole.Status == PotholeStatus.Expired)
+        {
+            return Problem(
+                title: "Pothole has expired",
+                detail: "This pothole has expired and can no longer be confirmed. Report it again if it is still there.",
+                statusCode: StatusCodes.Status409Conflict
+                );
+        }
+
+        // Count the confirmation and record when it happend (UTC).
+        pothole.ConfirmCount += 1;
+        pothole.LastConfirmedAt = DateTime.UtcNow;
+
+        // Promote it: if it is still only Reported and has enough confirmations, it becomes Confirmed.
+        if (pothole.Status == PotholeStatus.Reported && pothole.ConfirmCount >= ConfirmationsNeeded)
+        {
+            pothole.Status = PotholeStatus.Confirmed;
+        }
+
+        // Save. Because EF was tracking the object, it works out whci columns changed
+        // and writes an UPDATE for just those (ConfirmCount, LastConfirmedAt, maybe Status)
+        await _db.SaveChangesAsync();
+
+        // Reply "200 Ok" with the updated pothole.
         return Ok(PotholeResponse.FromEntity(pothole));
     }
 

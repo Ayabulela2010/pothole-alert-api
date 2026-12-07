@@ -1,33 +1,26 @@
-﻿// The rules we are testing.
+﻿// NEW: we now create Pothole objects, so we need the Models namespace.
+using PotholeAlert.Api.Models;
+
 using PotholeAlert.Api.Rules;
 
-// Xunit provides [Fact], [Theory], [InlineData] and Assert. The test project already references it.
 namespace PotholeAlert.Tests;
 
-// A test class is a normal class. The test runner finds every method inside it that is marked
-// with [Fact] or [Theory] and runs each one.
 public class PotholeRulesTests
 {
-    // [Theory] = "run this same test several times with different inputs".
-    // Each [InlineData(...)] line is one run: its values are passed in as first and second.
-    // The runner counts each line as a separate test.
-    // The name follows a common pattern: Method_ExpectedResult_Condition.
+    // ======================= HeadingsMatch (unchanged) =======================
+
     [Theory]
     [InlineData(90.0, 90.0)]    // identical headings
     [InlineData(90.0, 120.0)]   // 30 degrees apart
     [InlineData(90.0, 135.0)]   // exactly 45 apart: the boundary is allowed
-    [InlineData(135.0, 90.0)]   // same pair in the other order (order must not matter)
+    [InlineData(135.0, 90.0)]   // same pair in the other order
     [InlineData(350.0, 10.0)]   // 340 apart on paper, only 20 across the wrap-around
     [InlineData(10.0, 350.0)]   // the wrap-around pair in the other order
     [InlineData(0.0, 360.0)]    // 0 and 360 are the same direction (north)
     [InlineData(0.0, 315.0)]    // exactly 45 apart across the wrap-around: allowed
     public void HeadingsMatch_ReturnsTrue_WhenHeadingsAreCloseTogether(double first, double second)
     {
-        // Arrange/Act/Assert is the usual shape of a test:
-        // Act: call the code under test.
         var result = PotholeRules.HeadingsMatch(first, second);
-
-        // Assert: check the answer. If this is false, the test FAILS and tells us which inputs did it.
         Assert.True(result);
     }
 
@@ -41,18 +34,119 @@ public class PotholeRulesTests
     public void HeadingsMatch_ReturnsFalse_WhenHeadingsDifferTooMuch(double first, double second)
     {
         var result = PotholeRules.HeadingsMatch(first, second);
-
-        // This time the right answer is false.
         Assert.False(result);
     }
 
-    // [Fact] = "run this test once, with no inputs".
     [Fact]
     public void HeadingsMatch_ReturnsTrue_WhenEitherHeadingIsUnknown()
     {
-        // A missing heading (null) can't be said to differ, so it matches anything.
         Assert.True(PotholeRules.HeadingsMatch(null, 90.0));
         Assert.True(PotholeRules.HeadingsMatch(90.0, null));
         Assert.True(PotholeRules.HeadingsMatch(null, null));
+    }
+
+    // ======================= NEW: a helper for building test potholes =======================
+
+    // Builds a Pothole with just the fields the rules care about.
+    // Parameters with "= value" are optional: a test only mentions the ones it wants to change.
+    // We don't set Location, because the rules never look at it.
+    private static Pothole MakePothole(
+        PotholeStatus status = PotholeStatus.Reported,
+        int confirmCount = 0,
+        int dismissCount = 0)
+    {
+        return new Pothole
+        {
+            Status = status,
+            ConfirmCount = confirmCount,
+            DismissCount = dismissCount
+        };
+    }
+
+    // ======================= NEW: ApplyConfirmation =======================
+
+    [Fact]
+    public void ApplyConfirmation_IncrementsCountAndRecordsTime()
+    {
+        // Arrange: a fresh pothole and a FIXED time. Passing the time in is exactly why
+        // ApplyConfirmation takes it as a parameter: we can check the exact value.
+        var pothole = MakePothole(confirmCount: 2);
+        var now = new DateTime(2026, 12, 7, 9, 0, 0, DateTimeKind.Utc);
+
+        // Act
+        PotholeRules.ApplyConfirmation(pothole, now);
+
+        // Assert: Assert.Equal(expected, actual)
+        Assert.Equal(3, pothole.ConfirmCount);
+        Assert.Equal(now, pothole.LastConfirmedAt);
+    }
+
+    [Fact]
+    public void ApplyConfirmation_PromotesReportedToConfirmed()
+    {
+        var pothole = MakePothole(status: PotholeStatus.Reported);
+
+        PotholeRules.ApplyConfirmation(pothole, DateTime.UtcNow);
+
+        Assert.Equal(PotholeStatus.Confirmed, pothole.Status);
+    }
+
+    [Fact]
+    public void ApplyConfirmation_KeepsConfirmedPotholeConfirmed()
+    {
+        var pothole = MakePothole(status: PotholeStatus.Confirmed, confirmCount: 1);
+
+        PotholeRules.ApplyConfirmation(pothole, DateTime.UtcNow);
+
+        Assert.Equal(PotholeStatus.Confirmed, pothole.Status);
+    }
+
+    [Fact]
+    public void ApplyConfirmation_DoesNotReviveAnExpiredPothole()
+    {
+        // The controller refuses to confirm an expired pothole (409). This test records that,
+        // even if the rule were called directly, only a Reported pothole is ever promoted.
+        var pothole = MakePothole(status: PotholeStatus.Expired);
+
+        PotholeRules.ApplyConfirmation(pothole, DateTime.UtcNow);
+
+        Assert.Equal(PotholeStatus.Expired, pothole.Status);
+    }
+
+    // ======================= NEW: ApplyDismissal =======================
+
+    [Fact]
+    public void ApplyDismissal_IncrementsDismissCountByOne()
+    {
+        var pothole = MakePothole(dismissCount: 4);
+
+        PotholeRules.ApplyDismissal(pothole);
+
+        Assert.Equal(5, pothole.DismissCount);
+    }
+
+    // A table of cases. Each row gives: the starting status, the confirmations the pothole already has,
+    // the dismissals it already has BEFORE this dismissal, and the status we expect AFTER it.
+    // The rule: expire when dismissals (after adding this one) are at least 2 AND more than the confirmations.
+    [Theory]
+    [InlineData(PotholeStatus.Reported, 0, 0, PotholeStatus.Reported)]   // 1 dismissal: below the minimum of 2
+    [InlineData(PotholeStatus.Reported, 0, 1, PotholeStatus.Expired)]    // 2 dismissals, 2 > 0 confirmations
+    [InlineData(PotholeStatus.Confirmed, 1, 0, PotholeStatus.Confirmed)]  // 1 dismissal: below the minimum of 2
+    [InlineData(PotholeStatus.Confirmed, 1, 1, PotholeStatus.Expired)]    // 2 dismissals, 2 > 1 confirmation
+    [InlineData(PotholeStatus.Confirmed, 2, 1, PotholeStatus.Confirmed)]  // 2 dismissals, but 2 is NOT more than 2 confirmations
+    [InlineData(PotholeStatus.Confirmed, 2, 2, PotholeStatus.Expired)]    // 3 dismissals, 3 > 2 confirmations
+    [InlineData(PotholeStatus.Confirmed, 3, 2, PotholeStatus.Confirmed)]  // 3 dismissals, but 3 is NOT more than 3 confirmations
+    [InlineData(PotholeStatus.Confirmed, 3, 3, PotholeStatus.Expired)]    // 4 dismissals, 4 > 3 confirmations
+    public void ApplyDismissal_SetsTheExpectedStatus(
+        PotholeStatus startingStatus,
+        int confirmCount,
+        int dismissCountBefore,
+        PotholeStatus expectedStatus)
+    {
+        var pothole = MakePothole(startingStatus, confirmCount, dismissCountBefore);
+
+        PotholeRules.ApplyDismissal(pothole);
+
+        Assert.Equal(expectedStatus, pothole.Status);
     }
 }

@@ -15,6 +15,9 @@ builder.Services.AddControllers();
 // Learn more about configuring OpenAPI at https://aka.ms/aspnet/openapi
 builder.Services.AddOpenApi();
 
+// Register the rate limiter and apply our settings from ApiRateLimiting.
+builder.Services.AddRateLimiter(ApiRateLimiting.Configure);
+
 // Database setup (start)
 
 /*
@@ -86,6 +89,10 @@ app.UseHttpsRedirection();
 // Check the X-API-Key header on every /v1 request BEFORE it reaches a controller.
 // Order matters: requests pass through these lines from top to bottom.
 app.UseMiddleware<ApiKeyMiddleware>();
+
+// Count each request against the calling client's limit.
+// This MUST come after the API key check, which is what tells us who the client is.
+app.UseRateLimiter();
 
 app.UseAuthorization();
 
